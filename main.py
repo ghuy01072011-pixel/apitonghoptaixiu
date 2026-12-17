@@ -1,17 +1,17 @@
 # main.py
 """
 main.py -> gộp proxy (chạy local HTTP/WS relay hoặc dùng proxy URL của sunwin.py)
-và SunWin (login thẳng + lấy lịch sử/realtime WebSocket), giữ tương thích lc79 & betvip.
+và SunWin (login thẳng + lấy lịch sử/realtime WebSocket), giữ tương thích lc79 & betvip,
+đồng thời mở HTTP port theo biến môi trường PORT (Render) và tự auto-ping chính mình.
 
 Định dạng chuẩn hoá mặc định:
     {"phien":7205009,"xuc_xac":"6 + 2 + 5 = 13","ket_qua":"Tài"}
 
 Cách dùng:
-    python main.py                                   # mặc định lc79 (1 lần)
-    python main.py --source sunwin --once            # sunwin login thẳng + lấy lịch sử 1 lần
-    python main.py --source sunwin --loop 5          # sunwin login thẳng + theo dõi realtime/poll
-    python main.py --source proxy --proxy-port 8787  # chạy proxy relay local cho /id và /websocket
-    python main.py --source sunwin --api-url http://127.0.0.1:8787/id --ws-url ws://127.0.0.1:8787/websocket --once
+    python main.py                                   # mặc định lc79 + mở HTTP PORT + auto-ping
+    python main.py --source sunwin --loop 5 -u ... -p ...
+    python main.py --source proxy --proxy-port 8787
+    python main.py --no-http --no-ping               # tắt HTTP port và auto-ping nếu không cần
 """
 
 import argparse
@@ -19,6 +19,7 @@ import importlib
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import sys
@@ -26,7 +27,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import sunwin as sw
 
@@ -37,11 +38,20 @@ SOURCES = {
     "proxy": "proxy",
 }
 
-DEFAULT_PROXY_HOST = os.environ.get("PROXY_HOST", "0.0.0.0")
-DEFAULT_PROXY_PORT = int(os.environ.get("PROXY_PORT", "8787") or "8787")
+DEFAULT_HOST = os.environ.get("HOST", "0.0.0.0")
+DEFAULT_PORT = int(os.environ.get("PORT", "10000") or "10000")
+DEFAULT_PING_INTERVAL_S = float(os.environ.get("SELF_PING_INTERVAL", "240") or "240")
+DEFAULT_SELF_URL = (
+    os.environ.get("SELF_PING_URL")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or ""
+).strip()
+
+DEFAULT_PROXY_HOST = os.environ.get("PROXY_HOST", DEFAULT_HOST)
+DEFAULT_PROXY_PORT = int(os.environ.get("PROXY_PORT", str(DEFAULT_PORT)) or str(DEFAULT_PORT))
 DEFAULT_PROXY_KEY = os.environ.get("SUNWIN_PROXY_KEY", "")
 
-PROXY_CORS_HEADERS = {
+HTTP_CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Accept, Accept-Language, Authorization, x-proxy-key",
@@ -50,7 +60,7 @@ PROXY_CORS_HEADERS = {
 
 def emit(payload: Dict[str, Any]) -> None:
     """In 1 bản ghi dưới dạng JSON 1 dòng."""
-    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
 def normalize_sunwin_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -82,7 +92,68 @@ def normalize_sunwin_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-# ===================== LOCAL PROXY RELAY (/id + /websocket) =====================
+class SharedState:
+    """Lưu trạng thái phiên mới nhất, lịch sử gần đây và thông tin port/ping cho HTTP server."""
+
+    def __init__(self, max_items: int = 100) -> None:
+        self.max_items = max_items
+        self._lock = threading.Lock()
+        self.source: str = "lc79"
+        self.port: Optional[int] = None
+        self.ping_url: Optional[str] = None
+        self.last_ping_at: Optional[str] = None
+        self.last_ping_status: Optional[int] = None
+        self.latest: Optional[Dict[str, Any]] = None
+        self.history: List[Dict[str, Any]] = []
+
+    def set_meta(
+        self,
+        *,
+        source: Optional[str] = None,
+        port: Optional[int] = None,
+        ping_url: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            if source is not None:
+                self.source = source
+            if port is not None:
+                self.port = port
+            if ping_url is not None:
+                self.ping_url = ping_url
+
+    def record_ping(self, status_code: int) -> None:
+        with self._lock:
+            self.last_ping_at = sw.iso_now_utc()
+            self.last_ping_status = status_code
+
+    def add_session(self, item: Dict[str, Any]) -> None:
+        if not isinstance(item, dict) or "phien" not in item:
+            return
+        pid_str = str(item["phien"])
+        with self._lock:
+            self.latest = dict(item)
+            self.history = [x for x in self.history if str(x.get("phien")) != pid_str]
+            self.history.insert(0, dict(item))
+            if len(self.history) > self.max_items:
+                del self.history[self.max_items :]
+
+    def snapshot(self, limit: Optional[int] = None) -> Dict[str, Any]:
+        with self._lock:
+            hist = [dict(x) for x in (self.history[:limit] if limit else self.history)]
+            return {
+                "ok": True,
+                "source": self.source,
+                "port": self.port,
+                "pingUrl": self.ping_url,
+                "lastPingAt": self.last_ping_at,
+                "lastPingStatus": self.last_ping_status,
+                "latest": dict(self.latest) if self.latest else None,
+                "total": len(hist),
+                "history": hist,
+            }
+
+
+# ===================== HTTP PORT SERVER + AUTO PING =====================
 
 def _build_proxy_upstream_headers(incoming_headers: Any, is_ws: bool = False) -> Dict[str, str]:
     out: Dict[str, str] = {
@@ -104,7 +175,12 @@ def _build_proxy_upstream_headers(incoming_headers: Any, is_ws: bool = False) ->
 
 
 def _to_http_upgrade_url(ws_url: str, raw_query: str) -> str:
-    http_base = re.sub(r"^wss:", "https:", re.sub(r"^ws:", "http:", (ws_url or sw.DEFAULT_MINI_WS_JSON).strip()), flags=re.I)
+    http_base = re.sub(
+        r"^wss:",
+        "https:",
+        re.sub(r"^ws:", "http:", (ws_url or sw.DEFAULT_MINI_WS_JSON).strip()),
+        flags=re.I,
+    )
     clean_q = raw_query.lstrip("?")
     if not clean_q:
         return http_base
@@ -149,26 +225,31 @@ def _relay_tcp_bidirectional(sock_a: socket.socket, sock_b: socket.socket) -> No
             pass
 
 
-class LocalSunWinProxyServer:
+class ServiceHttpServer:
     """
-    Proxy relay local tương thích với proxy-sunwin.js:
-      - POST /id (hoặc POST /) -> chuyển tiếp tới upstream /id (mặc định sw.DEFAULT_API_URL)
-      - GET /websocket (Upgrade: websocket) -> mở kết nối WS tới upstream WS
-      - GET /health -> trạng thái proxy
+    HTTP server lắng nghe $PORT (mặc định 10000 cho Render):
+      - GET / hoặc /health hoặc /ping -> 200 OK (phục vụ cả health check & auto-ping)
+      - GET /latest -> phiên mới nhất
+      - GET /history?limit=20 -> danh sách phiên đã nhận
+      - POST /id (hoặc POST /) & GET /websocket -> proxy relay khi bật proxy mode
     """
 
     def __init__(
         self,
+        state: SharedState,
         *,
-        host: str = DEFAULT_PROXY_HOST,
-        port: int = DEFAULT_PROXY_PORT,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        enable_proxy: bool = False,
         upstream_id_url: str = sw.DEFAULT_API_URL,
         upstream_ws_url: str = sw.DEFAULT_MINI_WS_JSON,
         proxy_key: str = DEFAULT_PROXY_KEY,
         verify_ssl: bool = True,
     ) -> None:
+        self.state = state
         self.host = host
         self.port = port
+        self.enable_proxy = enable_proxy
         self.upstream_id_url = upstream_id_url
         self.upstream_ws_url = upstream_ws_url
         self.proxy_key = proxy_key
@@ -187,7 +268,7 @@ class LocalSunWinProxyServer:
         return secret in (h_key, bearer, q_key)
 
     def _make_handler(self):
-        proxy = self
+        srv = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -198,7 +279,7 @@ class LocalSunWinProxyServer:
             def _send_json(self, status: int, obj: Any) -> None:
                 raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
-                for k, v in PROXY_CORS_HEADERS.items():
+                for k, v in HTTP_CORS_HEADERS.items():
                     self.send_header(k, v)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
@@ -208,19 +289,21 @@ class LocalSunWinProxyServer:
 
             def do_OPTIONS(self) -> None:
                 self.send_response(204)
-                for k, v in PROXY_CORS_HEADERS.items():
+                for k, v in HTTP_CORS_HEADERS.items():
                     self.send_header(k, v)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def _try_upgrade_ws(self, parsed: urllib.parse.SplitResult, pathname: str) -> bool:
+                if not srv.enable_proxy:
+                    return False
                 upgrade_val = (self.headers.get("Upgrade") or "").lower()
                 is_ws_path = pathname in ("/websocket", "/ws") or (pathname == "/" and upgrade_val == "websocket")
                 if not is_ws_path:
                     return False
 
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-                if not proxy._is_authorized(self.headers, qs):
+                if not srv._is_authorized(self.headers, qs):
                     self._send_json(401, {"error": "Unauthorized proxy key"})
                     return True
 
@@ -233,10 +316,13 @@ class LocalSunWinProxyServer:
                     self._send_json(400, {"error": "Missing Sec-WebSocket-Key"})
                     return True
 
-                # Xoá param `key` trước khi chuyển tiếp query tới upstream
-                fwd_pairs = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if k != "key"]
+                fwd_pairs = [
+                    (k, v)
+                    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                    if k != "key"
+                ]
                 fwd_query = urllib.parse.urlencode(fwd_pairs)
-                target_http_url = _to_http_upgrade_url(proxy.upstream_ws_url, fwd_query)
+                target_http_url = _to_http_upgrade_url(srv.upstream_ws_url, fwd_query)
                 up = urllib.parse.urlsplit(target_http_url)
                 up_host = up.hostname or ""
                 up_is_tls = up.scheme == "https"
@@ -252,7 +338,7 @@ class LocalSunWinProxyServer:
                         up_port,
                         timeout=15.0,
                         use_tls=up_is_tls,
-                        verify_ssl=proxy.verify_ssl,
+                        verify_ssl=srv.verify_ssl,
                     )
                     host_hdr = f"{up_host}:{up.port}" if up.port else up_host
                     req_lines = [
@@ -300,7 +386,6 @@ class LocalSunWinProxyServer:
                         up_sock.close()
                         return True
 
-                    # Gửi 101 Switching Protocols về client
                     out_101 = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade"]
                     for line in head_lines[1:]:
                         if ":" in line:
@@ -333,26 +418,43 @@ class LocalSunWinProxyServer:
                     return
 
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-                if not proxy._is_authorized(self.headers, qs):
-                    self._send_json(401, {"error": "Unauthorized proxy key"})
-                    return
+                if srv.enable_proxy and pathname not in ("/", "/health", "/ping", "/status", "/latest", "/history"):
+                    if not srv._is_authorized(self.headers, qs):
+                        self._send_json(401, {"error": "Unauthorized proxy key"})
+                        return
 
-                if pathname in ("/", "/health", "/status"):
+                if pathname in ("/", "/health", "/ping", "/status"):
+                    snap = srv.state.snapshot(limit=5)
                     self._send_json(
                         200,
                         {
                             "ok": True,
-                            "service": "SunWin Local Proxy Relay",
-                            "protectedByKey": bool((proxy.proxy_key or "").strip()),
-                            "upstreamId": proxy.upstream_id_url,
-                            "upstreamWs": proxy.upstream_ws_url,
-                            "endpoints": {
-                                "idProxy": ["POST /id", "POST /"],
-                                "wsProxy": "GET /websocket (Upgrade: websocket)",
-                                "health": "GET /health",
-                            },
+                            "service": "Main Data + Proxy Service",
+                            "source": snap["source"],
+                            "port": snap["port"],
+                            "pingUrl": snap["pingUrl"],
+                            "lastPingAt": snap["lastPingAt"],
+                            "lastPingStatus": snap["lastPingStatus"],
+                            "latest": snap["latest"],
                         },
                     )
+                    return
+
+                if pathname == "/latest":
+                    snap = srv.state.snapshot(limit=1)
+                    self._send_json(200, snap["latest"] or {})
+                    return
+
+                if pathname == "/history":
+                    limit: Optional[int] = None
+                    if "limit" in qs and qs["limit"]:
+                        try:
+                            val = int(qs["limit"][0])
+                            if val > 0:
+                                limit = val
+                        except ValueError:
+                            pass
+                    self._send_json(200, srv.state.snapshot(limit=limit))
                     return
 
                 self._send_json(404, {"error": "Not Found"})
@@ -362,12 +464,12 @@ class LocalSunWinProxyServer:
                 pathname = parsed.path.rstrip("/") or "/"
                 qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
-                if not proxy._is_authorized(self.headers, qs):
-                    self._send_json(401, {"error": "Unauthorized proxy key"})
+                if not srv.enable_proxy or pathname not in ("/id", "/"):
+                    self._send_json(404, {"error": "Not Found"})
                     return
 
-                if pathname not in ("/id", "/"):
-                    self._send_json(404, {"error": "Not Found"})
+                if not srv._is_authorized(self.headers, qs):
+                    self._send_json(401, {"error": "Unauthorized proxy key"})
                     return
 
                 try:
@@ -378,19 +480,19 @@ class LocalSunWinProxyServer:
 
                 try:
                     up_res = sw.http_request(
-                        proxy.upstream_id_url,
+                        srv.upstream_id_url,
                         method="POST",
                         headers=_build_proxy_upstream_headers(self.headers, is_ws=False),
                         body=body_bytes,
                         timeout_ms=15000,
-                        verify_ssl=proxy.verify_ssl,
+                        verify_ssl=srv.verify_ssl,
                     )
                     resp_body = up_res["body"].encode("utf-8")
                     status_code = int(up_res["status_code"])
                     ct = up_res["headers"].get("content-type") or "application/json; charset=utf-8"
 
                     self.send_response(status_code)
-                    for k, v in PROXY_CORS_HEADERS.items():
+                    for k, v in HTTP_CORS_HEADERS.items():
                         self.send_header(k, v)
                     self.send_header("Content-Type", ct)
                     self.send_header("Content-Length", str(len(resp_body)))
@@ -411,7 +513,7 @@ class LocalSunWinProxyServer:
         self._httpd = ThreadingHTTPServer((self.host, self.port), self._make_handler())
         self._httpd.daemon_threads = True
         actual_port = int(self._httpd.server_address[1])
-        self._thread = threading.Thread(target=self._httpd.serve_forever, name="LocalSunWinProxy", daemon=True)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="ServiceHttpServer", daemon=True)
         self._thread.start()
         return actual_port
 
@@ -426,7 +528,72 @@ class LocalSunWinProxyServer:
                 pass
 
 
-# ===================== SUNWIN RUNNER =====================
+class AutoPinger:
+    """Tự động gửi HTTP GET định kỳ tới chính dịch vụ để giữ port và instance luôn hoạt động."""
+
+    def __init__(
+        self,
+        url: str,
+        state: SharedState,
+        *,
+        interval_s: float = DEFAULT_PING_INTERVAL_S,
+        verify_ssl: bool = True,
+    ) -> None:
+        self.url = url
+        self.state = state
+        self.interval_s = max(10.0, float(interval_s))
+        self.verify_ssl = verify_ssl
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def ping_once(self) -> None:
+        try:
+            res = sw.http_request(
+                self.url,
+                method="GET",
+                timeout_ms=8000,
+                verify_ssl=self.verify_ssl,
+            )
+            code = int(res.get("status_code", 0))
+            self.state.record_ping(code)
+            print(f"# [auto-ping] {self.url} -> HTTP {code}", file=sys.stderr, flush=True)
+        except Exception as exc:
+            print(f"# [auto-ping] lỗi {self.url}: {exc}", file=sys.stderr, flush=True)
+
+    def start(self) -> None:
+        if not self.url or (self._thread is not None and self._thread.is_alive()):
+            return
+        self._stop.clear()
+
+        def _loop() -> None:
+            # Ping ngay lần đầu sau vài giây để server kịp listen
+            if not self._stop.wait(3.0):
+                self.ping_once()
+            while not self._stop.wait(self.interval_s):
+                self.ping_once()
+
+        self._thread = threading.Thread(target=_loop, name="AutoPinger", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+def _resolve_self_ping_url(args: argparse.Namespace, actual_port: int) -> str:
+    if args.no_ping:
+        return ""
+    if args.ping_url:
+        return args.ping_url.strip()
+    if DEFAULT_SELF_URL:
+        base = DEFAULT_SELF_URL.rstrip("/")
+        return base if base.endswith("/health") or base.endswith("/ping") else f"{base}/health"
+    host_for_ping = "127.0.0.1" if args.host in ("0.0.0.0", "", "::") else args.host
+    return f"http://{host_for_ping}:{actual_port}/health"
+
+
+# ===================== SUNWIN / PROXY / LC79 / BETVIP RUNNERS =====================
 
 def _build_sunwin_config(args: argparse.Namespace) -> sw.SunWinConfig:
     cfg = sw.SunWinConfig()
@@ -435,13 +602,22 @@ def _build_sunwin_config(args: argparse.Namespace) -> sw.SunWinConfig:
     if args.password is not None:
         cfg.password = args.password
     if args.direct:
+        cfg.proxy_url = ""
         cfg.api_url = ""
         cfg.mini_ws_json_url = ""
         cfg.mini_ws_binary_url = ""
-    if args.api_url is not None:
-        cfg.api_url = args.api_url
-    if args.ws_url is not None:
-        cfg.mini_ws_json_url = args.ws_url
+    if args.proxy_url is not None:
+        cfg.proxy_url = args.proxy_url
+        cfg.api_url, cfg.mini_ws_json_url = sw.normalize_proxy_endpoints(
+            proxy_url=args.proxy_url,
+            api_url=args.api_url,
+            ws_url=args.ws_url,
+        )
+    else:
+        if args.api_url is not None:
+            cfg.api_url = args.api_url
+        if args.ws_url is not None:
+            cfg.mini_ws_json_url = args.ws_url
     if args.ws_bin_url is not None:
         cfg.mini_ws_binary_url = args.ws_bin_url
     if args.proxy_key is not None:
@@ -475,7 +651,7 @@ def _build_sunwin_config(args: argparse.Namespace) -> sw.SunWinConfig:
     return cfg
 
 
-def run_sunwin(args: argparse.Namespace) -> int:
+def run_sunwin(args: argparse.Namespace, state: SharedState, pinger: Optional[AutoPinger]) -> int:
     cfg = _build_sunwin_config(args)
     client = sw.SunWinClient(cfg, logger=lambda msg: print(msg, file=sys.stderr, flush=True))
 
@@ -501,34 +677,6 @@ def run_sunwin(args: argparse.Namespace) -> int:
         )
         return 0
 
-    if args.once or args.loop <= 0:
-        try:
-            res = client.fetch_history_once(
-                timeout_s=args.timeout if args.timeout > 0 else 15.0,
-                limit=args.limit if args.limit > 0 else None,
-                force_login=args.force_login,
-            )
-        except Exception as exc:
-            print(f"Lỗi (sunwin): {exc}", file=sys.stderr)
-            return 1
-
-        normalized_list = []
-        for item in res.get("history", []):
-            norm = normalize_sunwin_entry(item)
-            if norm is not None:
-                normalized_list.append(norm)
-                emit(norm)
-
-        print(
-            f"# Nguồn: sunwin | Tổng: {len(normalized_list)} phiên",
-            file=sys.stderr,
-        )
-        return 0
-
-    # Chế độ chạy lặp/realtime cho SunWin
-    if args.force_login:
-        client.invalidate_session()
-
     seen = set()
     emit_lock = threading.Lock()
 
@@ -541,61 +689,71 @@ def run_sunwin(args: argparse.Namespace) -> int:
             if pid_key in seen:
                 return
             seen.add(pid_key)
+            state.add_session(norm)
             emit(norm)
-            sys.stdout.flush()
 
-    def _on_history(hist: List[Dict[str, Any]]) -> None:
-        for item in reversed(hist):
-            _emit_entry(item)
+    if args.once:
+        try:
+            res = client.fetch_history_once(
+                timeout_s=args.timeout if args.timeout > 0 else 15.0,
+                limit=args.limit if args.limit > 0 else None,
+                force_login=args.force_login,
+            )
+        except Exception as exc:
+            print(f"Lỗi (sunwin): {exc}", file=sys.stderr)
+            return 1
 
-    client.on_history = _on_history
-    client.on_result = _on_entry
+        count = 0
+        for item in res.get("history", []):
+            norm = normalize_sunwin_entry(item)
+            if norm is not None:
+                state.add_session(norm)
+                emit(norm)
+                count += 1
+        print(f"# Nguồn: sunwin | Tổng: {count} phiên", file=sys.stderr, flush=True)
+        return 0
+
+    poll_interval = args.loop if args.loop > 0 else 5.0
+    if args.force_login:
+        client.invalidate_session()
+
+    client.on_history = lambda hist: [_emit_entry(x) for x in reversed(hist)]
+    client.on_result = _emit_entry
 
     stop_flag = threading.Event()
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         stop_flag.set()
 
-    import signal
     signal.signal(signal.SIGINT, _handle_sig)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_sig)
 
+    if pinger is not None:
+        pinger.start()
+
     print(
-        f"# Đang kết nối 'sunwin' (poll/realtime mỗi {args.loop}s)... (Ctrl+C để dừng)",
+        f"# Đang kết nối 'sunwin' (poll/realtime mỗi {poll_interval}s)... (Ctrl+C để dừng)",
         file=sys.stderr,
+        flush=True,
     )
     client.start()
 
     try:
         while not stop_flag.is_set():
-            stop_flag.wait(args.loop)
+            stop_flag.wait(poll_interval)
             if not stop_flag.is_set():
                 client.request_resubscribe()
     finally:
         client.stop()
 
-    print("\n# Đã dừng.", file=sys.stderr)
+    print("\n# Đã dừng.", file=sys.stderr, flush=True)
     return 0
 
 
-def run_proxy(args: argparse.Namespace) -> int:
-    upstream_id = args.api_url or sw.DEFAULT_API_URL
-    upstream_ws = args.ws_url or sw.DEFAULT_MINI_WS_JSON
-    proxy_key = args.proxy_key if args.proxy_key is not None else DEFAULT_PROXY_KEY
-
-    server = LocalSunWinProxyServer(
-        host=args.proxy_host,
-        port=args.proxy_port,
-        upstream_id_url=upstream_id,
-        upstream_ws_url=upstream_ws,
-        proxy_key=proxy_key,
-        verify_ssl=not args.insecure,
-    )
-    actual_port = server.start()
+def run_proxy_only(args: argparse.Namespace, state: SharedState, pinger: Optional[AutoPinger]) -> int:
     stop_flag = threading.Event()
 
-    import signal
     def _handle_sig(_signum: int, _frame: Any) -> None:
         stop_flag.set()
 
@@ -603,28 +761,29 @@ def run_proxy(args: argparse.Namespace) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_sig)
 
+    if pinger is not None:
+        pinger.start()
+
     print(
-        f"# Proxy SunWin đang chạy tại http://{args.proxy_host}:{actual_port} "
-        f"(ID -> {upstream_id} | WS -> {upstream_ws})... (Ctrl+C để dừng)",
+        f"# Proxy + HTTP server đang chạy tại http://{args.host}:{state.port} ... (Ctrl+C để dừng)",
         file=sys.stderr,
+        flush=True,
     )
     try:
         while not stop_flag.is_set():
             stop_flag.wait(0.5)
     finally:
-        server.stop()
-    print("\n# Đã dừng proxy.", file=sys.stderr)
+        pass
+    print("\n# Đã dừng proxy.", file=sys.stderr, flush=True)
     return 0
 
-
-# ===================== LC79 / BETVIP RUNNER =====================
 
 def load_source(name: str):
     module = importlib.import_module(SOURCES[name])
     return module, list(module.URLS)
 
 
-def run_api_source(args: argparse.Namespace) -> int:
+def run_api_source(args: argparse.Namespace, state: SharedState, pinger: Optional[AutoPinger]) -> int:
     module, urls = load_source(args.source)
 
     if args.url and args.url not in urls:
@@ -636,7 +795,7 @@ def run_api_source(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if args.loop <= 0:
+    if args.once:
         try:
             sessions = module.get_sessions_normalized(url=args.url)
         except Exception as e:
@@ -644,18 +803,28 @@ def run_api_source(args: argparse.Namespace) -> int:
             return 1
 
         for s in sessions:
+            state.add_session(s)
             emit(s)
-
-        print(
-            f"# Nguồn: {args.source} | Tổng: {len(sessions)} phiên",
-            file=sys.stderr,
-        )
+        print(f"# Nguồn: {args.source} | Tổng: {len(sessions)} phiên", file=sys.stderr, flush=True)
         return 0
 
+    poll_interval = args.loop if args.loop > 0 else 5.0
     seen = set()
-    print(f"# Đang poll '{args.source}' mỗi {args.loop}s... (Ctrl+C để dừng)", file=sys.stderr)
+    stop_flag = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_flag.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_sig)
+
+    if pinger is not None:
+        pinger.start()
+
+    print(f"# Đang poll '{args.source}' mỗi {poll_interval}s... (Ctrl+C để dừng)", file=sys.stderr, flush=True)
     try:
-        while True:
+        while not stop_flag.is_set():
             try:
                 sessions = module.get_sessions_normalized(url=args.url)
                 for s in sessions:
@@ -663,19 +832,21 @@ def run_api_source(args: argparse.Namespace) -> int:
                     if pid in seen:
                         continue
                     seen.add(pid)
+                    state.add_session(s)
                     emit(s)
-                sys.stdout.flush()
             except Exception as e:
-                print(f"Lỗi ({args.source}): {e}", file=sys.stderr)
-            time.sleep(args.loop)
-    except KeyboardInterrupt:
-        print("\n# Đã dừng.", file=sys.stderr)
+                print(f"Lỗi ({args.source}): {e}", file=sys.stderr, flush=True)
+            stop_flag.wait(poll_interval)
+    finally:
+        pass
+
+    print("\n# Đã dừng.", file=sys.stderr, flush=True)
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Lấy phiên tài xỉu hũ (lc79 / betvip / sunwin) & proxy relay"
+        description="Lấy phiên tài xỉu hũ (lc79 / betvip / sunwin) + HTTP port + auto-ping"
     )
     parser.add_argument(
         "--source",
@@ -690,14 +861,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--loop",
         type=float,
-        default=0,
+        default=5.0,
         metavar="GIÂY",
-        help="Nếu > 0, tự động lặp/poll mỗi GIÂY giây (chỉ in phiên mới).",
+        help="Chu kỳ lặp/poll mỗi GIÂY giây (mặc định: 5.0s).",
     )
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Với --source sunwin: đăng nhập, lấy lịch sử phiên 1 lần rồi thoát.",
+        help="Chạy 1 lần rồi thoát (không giữ tiến trình chạy lâu dài).",
     )
     parser.add_argument(
         "--login-only",
@@ -705,9 +876,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Với --source sunwin: chỉ đăng nhập /id và xuất thông tin session/token.",
     )
 
+    # Tham số Port & Auto-Ping
+    parser.add_argument("--host", default=DEFAULT_HOST, help="Host mở HTTP port (mặc định: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port HTTP lắng nghe (mặc định: env PORT hoặc 10000)")
+    parser.add_argument("--no-http", action="store_true", help="Không mở HTTP port server")
+    parser.add_argument("--ping-url", default=None, help="URL tự ping (mặc định tự suy từ RENDER_EXTERNAL_URL/SELF_PING_URL/localhost)")
+    parser.add_argument("--ping-interval", type=float, default=DEFAULT_PING_INTERVAL_S, help="Chu kỳ tự ping (giây, mặc định: 240)")
+    parser.add_argument("--no-ping", action="store_true", help="Tắt auto-ping chính mình")
+
     # Tham số SunWin login & endpoint
     parser.add_argument("-u", "--username", default=None, help="Tài khoản SunWin (env: SUNWIN_USERNAME)")
     parser.add_argument("-p", "--password", default=None, help="Mật khẩu SunWin (env: SUNWIN_PASSWORD)")
+    parser.add_argument("--proxy-url", default=None, help="Link proxy chính (env: SUNWIN_PROXY_URL)")
     parser.add_argument("--api-url", default=None, help="Endpoint /id (mặc định dùng proxy trong sunwin.py)")
     parser.add_argument("--ws-url", default=None, help="Endpoint WS JSON (mặc định dùng proxy trong sunwin.py)")
     parser.add_argument("--ws-bin-url", default=None, help="Endpoint WS Binary")
@@ -730,8 +910,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=float, default=15.0, help="Timeout chờ phản hồi (giây)")
 
     # Tham số chạy proxy local
-    parser.add_argument("--proxy-host", default=DEFAULT_PROXY_HOST, help="Host chạy proxy local (mặc định: 0.0.0.0)")
-    parser.add_argument("--proxy-port", type=int, default=DEFAULT_PROXY_PORT, help="Port chạy proxy local (mặc định: 8787)")
+    parser.add_argument("--proxy-host", default=DEFAULT_PROXY_HOST, help="Host chạy proxy local")
+    parser.add_argument("--proxy-port", type=int, default=DEFAULT_PROXY_PORT, help="Port chạy proxy local")
     return parser
 
 
@@ -739,11 +919,48 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.source == "proxy":
-        return run_proxy(args)
-    if args.source == "sunwin":
-        return run_sunwin(args)
-    return run_api_source(args)
+    state = SharedState(max_items=max(10, args.max_history))
+    state.set_meta(source=args.source)
+
+    http_server: Optional[ServiceHttpServer] = None
+    pinger: Optional[AutoPinger] = None
+    listen_port = args.proxy_port if args.source == "proxy" else args.port
+
+    if not args.no_http and not args.login_only:
+        http_server = ServiceHttpServer(
+            state,
+            host=args.host,
+            port=listen_port,
+            enable_proxy=(args.source == "proxy"),
+            upstream_id_url=args.api_url or sw.DEFAULT_API_URL,
+            upstream_ws_url=args.ws_url or sw.DEFAULT_MINI_WS_JSON,
+            proxy_key=args.proxy_key if args.proxy_key is not None else DEFAULT_PROXY_KEY,
+            verify_ssl=not args.insecure,
+        )
+        actual_port = http_server.start()
+        ping_url = _resolve_self_ping_url(args, actual_port)
+        state.set_meta(port=actual_port, ping_url=ping_url or None)
+        print(f"# HTTP server đang lắng nghe cổng {actual_port} (GET /health, /latest, /history)", file=sys.stderr, flush=True)
+
+        if ping_url and not args.once:
+            pinger = AutoPinger(
+                ping_url,
+                state,
+                interval_s=args.ping_interval,
+                verify_ssl=not args.insecure,
+            )
+
+    try:
+        if args.source == "proxy":
+            return run_proxy_only(args, state, pinger)
+        if args.source == "sunwin":
+            return run_sunwin(args, state, pinger)
+        return run_api_source(args, state, pinger)
+    finally:
+        if pinger is not None:
+            pinger.stop()
+        if http_server is not None:
+            http_server.stop()
 
 
 if __name__ == "__main__":
