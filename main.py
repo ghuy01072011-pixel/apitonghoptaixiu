@@ -4,11 +4,12 @@ import logging
 import os
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
 import httpx
-from aiohttp import web
+from flask import Flask
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -21,16 +22,16 @@ BOT_TOKEN       = "9282620871:AAHHNc4nVBVgkOGYKS__T4hSlc0Qw-wUkqY"
 ADMIN_ID        = 8363711905
 ADMIN_USERNAME  = "HuyDaiXuVn"
 SUPPORT_CHANNEL = "HuyDaiXuVn_Channel"
-CHANNEL_ID      = -1005823097948          # Group thông báo
+CHANNEL_ID      = -1005823097948
 
-BANK_ID      = "970422"                    # MB Bank
+BANK_ID      = "970422"                 # MB Bank
 BANK_ACCOUNT = "101072011"
 ACCOUNT_NAME = "NGUYEN VAN GIA HUY"
 WEBSITE      = "HuyDaiXuVn.Site"
 MAX_DEVICES  = 2
 DB_FILE      = "keys.db"
 
-KEEP_ALIVE_INTERVAL = 600                  # 10 phút
+KEEP_ALIVE_INTERVAL = 600               # 10 phút
 
 PLANS = {
     "1d":      {"name": "1 Ngày",     "days": 1,    "price": 20_000},
@@ -44,7 +45,7 @@ PLANS = {
 logging.basicConfig(format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ══════════════ STYLE VIP ══════════════
+# ══════════════ STYLE ══════════════
 LINE  = "▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰"
 STAR  = "✨"
 CROWN = "👑"
@@ -109,57 +110,58 @@ def pool_stats():
     return rows
 
 
-# ══════════════ WEB SERVER + SELF-PING (CHO RENDER) ══════════════
-async def health_handler(request):
-    uptime = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
-    return web.Response(
-        text=f"🤖 HDX VIP Bot — ONLINE\n⏰ {uptime}",
-        content_type="text/plain"
-    )
+# ══════════════ FLASK WEB SERVER ══════════════
+flask_app = Flask(__name__)
 
 
-async def start_web_server():
-    web_app = web.Application()
-    web_app.router.add_get("/", health_handler)
-    web_app.router.add_get("/health", health_handler)
-    web_app.router.add_get("/ping", health_handler)
-
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    port = int(os.getenv("PORT", 8080))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    logger.info(f"🌐 Web server đang chạy trên cổng {port}")
+@flask_app.route("/")
+@flask_app.route("/health")
+@flask_app.route("/ping")
+def health():
+    now = datetime.now().strftime("%H:%M:%S %d/%m/%Y")
+    return f"🤖 HDX VIP Bot — ONLINE\n⏰ {now}", 200
 
 
-async def keep_alive_task():
-    """Tự ping chính mình để Render không cho ngủ."""
+def start_flask():
+    """Chạy Flask trong thread riêng để không block bot."""
+    def _run():
+        try:
+            port = int(os.getenv("PORT", 8080))
+            logger.info(f"🌐 Flask web server khởi động trên cổng {port}")
+            flask_app.run(
+                host="0.0.0.0", port=port,
+                debug=False, use_reloader=False, threaded=True
+            )
+        except Exception as e:
+            logger.error(f"❌ Flask lỗi: {e}")
+
+    t = threading.Thread(target=_run, daemon=True, name="FlaskThread")
+    t.start()
+
+
+# ══════════════ AUTO PING (RENDER KEEP-ALIVE) ══════════════
+async def keep_alive_loop():
     url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SELF_URL")
     if not url:
-        logger.info("💡 Không có RENDER_EXTERNAL_URL → bỏ qua self-ping")
+        logger.info("💡 Không có RENDER_EXTERNAL_URL → tắt self-ping (local mode)")
         return
 
-    logger.info(f"🔁 Keep-alive bật — ping {url} mỗi {KEEP_ALIVE_INTERVAL}s")
+    logger.info(f"🔁 Self-ping bật — ping {url} mỗi {KEEP_ALIVE_INTERVAL}s")
     async with httpx.AsyncClient() as client:
         while True:
             try:
                 await asyncio.sleep(KEEP_ALIVE_INTERVAL)
                 r = await client.get(url.rstrip("/") + "/health", timeout=30)
-                logger.info(f"🔁 Self-ping → HTTP {r.status_code}")
+                logger.info(f"🔁 Ping OK: HTTP {r.status_code}")
             except Exception as e:
-                logger.warning(f"⚠️ Self-ping lỗi: {e}")
+                logger.warning(f"⚠️ Ping lỗi: {e}")
 
 
-async def post_init(application):
-    """Chạy sau khi bot khởi động."""
-    if os.getenv("PORT"):
-        asyncio.create_task(start_web_server())
-        asyncio.create_task(keep_alive_task())
-    else:
-        logger.info("💡 Worker mode — không cần web server")
+async def post_init(application: Application):
+    asyncio.create_task(keep_alive_loop())
 
 
-# ══════════════ MENU VIP ══════════════
+# ══════════════ MENU ══════════════
 def main_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🛒  MUA KEY NGAY  💎", callback_data="show_plans")],
@@ -360,15 +362,13 @@ async def handle_cancel(q, user, order_code):
     c.commit(); c.close()
 
     await q.edit_message_caption(
-        f"❌ <b>Đã hủy đơn #{order_code}</b>\n\n"
-        f"Tạo đơn mới bằng /muakey",
+        f"❌ <b>Đã hủy đơn #{order_code}</b>\n\nTạo đơn mới bằng /muakey",
         parse_mode="HTML"
     )
 
 
 # ══════════════ THÔNG BÁO KÊNH ══════════════
 async def notify_channel_purchase(bot, order, key_row):
-    """Gửi thông báo CẢM ƠN + thông tin đơn hàng lên group kênh."""
     try:
         plan = PLANS[order["plan"]]
         now = datetime.now()
@@ -377,7 +377,6 @@ async def notify_channel_purchase(bot, order, key_row):
         if key_row["expires_at"]:
             exp_str = datetime.fromisoformat(key_row["expires_at"]).strftime("%d/%m/%Y %H:%M")
 
-        # Ẩn một phần key để bảo mật
         key_str = key_row["key"]
         masked_key = key_str[:12] + "••••••" + key_str[-4:] if len(key_str) > 18 else key_str
 
@@ -400,7 +399,6 @@ async def notify_channel_purchase(bot, order, key_row):
         )
         await bot.send_message(CHANNEL_ID, text, parse_mode="HTML")
         logger.info(f"📢 Đã thông báo mua hàng lên kênh {CHANNEL_ID}")
-
     except Exception as e:
         logger.warning(f"⚠️ Không gửi được thông báo kênh: {e}")
 
@@ -437,7 +435,6 @@ async def handle_approve(q, order_code):
               (key_row["key"], now_iso, order_code))
     c.commit(); c.close()
 
-    # Gửi key VIP cho user
     plan = PLANS[order["plan"]]
     exp_str = "Vĩnh viễn ♾️"
     if key_row["expires_at"]:
@@ -465,7 +462,6 @@ async def handle_approve(q, order_code):
     except Exception as e:
         await q.message.reply_text(f"⚠️ Không gửi được key cho user {order['user_id']}: {e}")
 
-    # 📢 Thông báo lên group kênh
     await notify_channel_purchase(q.bot, order, key_row)
 
     await q.edit_message_text(
@@ -702,7 +698,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
-# ══════════════ /testchannel (admin) ══════════════
+# ══════════════ /testchannel ══════════════
 async def testchannel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         await update.message.reply_text("❌ Chỉ admin.")
@@ -838,6 +834,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ══════════════ MAIN ══════════════
 def main():
     init_db()
+
+    # 🚀 Bật Flask web server trước
+    start_flask()
+
+    # 🤖 Khởi động bot
     app = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -845,15 +846,15 @@ def main():
         .build()
     )
 
-    app.add_handler(CommandHandler("start",   start))
-    app.add_handler(CommandHandler("muakey",  muakey))
-    app.add_handler(CommandHandler("mykeys",  mykeys))
-    app.add_handler(CommandHandler("help",    help_cmd))
-    app.add_handler(CommandHandler("website", website_cmd))
-    app.add_handler(CommandHandler("support", support_cmd))
-    app.add_handler(CommandHandler("up",      up_cmd))
-    app.add_handler(CommandHandler("stats",   stats_cmd))
-    app.add_handler(CommandHandler("testchannel", testchannel_cmd))
+    app.add_handler(CommandHandler("start",        start))
+    app.add_handler(CommandHandler("muakey",       muakey))
+    app.add_handler(CommandHandler("mykeys",       mykeys))
+    app.add_handler(CommandHandler("help",         help_cmd))
+    app.add_handler(CommandHandler("website",      website_cmd))
+    app.add_handler(CommandHandler("support",      support_cmd))
+    app.add_handler(CommandHandler("up",           up_cmd))
+    app.add_handler(CommandHandler("stats",        stats_cmd))
+    app.add_handler(CommandHandler("testchannel",  testchannel_cmd))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
 
