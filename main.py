@@ -28,6 +28,7 @@ from telegram.ext import (
 # ================== CẤU HÌNH ==================
 BOT_TOKEN     = os.getenv("BOT_TOKEN", "9282620871:AAHHNc4nVBVgkOGYKS__T4hSlc0Qw-wUkqY")
 BOT_USERNAME  = os.getenv("BOT_USERNAME", "@HuyDaiXuVn_Bot")
+BOT_LINK      = f"https://t.me/{BOT_USERNAME.lstrip('@')}"
 WEBSITE       = "https://HuyDaiXuVn.Site"
 CHANNEL_LINK  = "https://t.me/HuyDaiXuVn_Channel"
 GROUP_LINK    = "https://t.me/HuyDaiXuVn_Channel"
@@ -144,27 +145,34 @@ def count_user_keys(user_id):
 def gen_order_code():
     return "HDX" + "".join(random.choices(string.digits, k=6))
 
-def pop_key_from_pool(plan_code, user_id=None):
+# ================== LẤY KEY TỪ POOL (XOÁ LUÔN, KHÔNG LẶP) ==================
+def pop_key_from_pool(plan_code):
+    """
+    Lấy 1 key available trong pool và XOÁ HẲN khỏi pool.
+    Trả về (key_code, expires) hoặc (None, None) nếu hết key.
+    """
     cur.execute(
         "SELECT id, key_code, expires FROM key_pool WHERE plan=? AND status='available' ORDER BY id ASC LIMIT 1",
         (plan_code,),
     )
     row = cur.fetchone()
-    if row:
-        cur.execute(
-            "UPDATE key_pool SET status='sold', sold_to=?, sold_at=? WHERE id=?",
-            (user_id, datetime.now().strftime("%d/%m/%Y %H:%M"), row[0]),
-        )
-        conn.commit()
-        return row[1], row[2]
-    chars = string.ascii_uppercase + string.digits
-    fallback = "HDX-KEY-" + "".join(random.choices(chars, k=12))
-    return fallback, "Không giới hạn"
+    if not row:
+        return None, None
+    cur.execute("DELETE FROM key_pool WHERE id=?", (row[0],))
+    conn.commit()
+    return row[1], row[2]
+
+def count_pool(plan_code=None):
+    if plan_code:
+        cur.execute("SELECT COUNT(*) FROM key_pool WHERE plan=? AND status='available'", (plan_code,))
+    else:
+        cur.execute("SELECT COUNT(*) FROM key_pool WHERE status='available'")
+    return cur.fetchone()[0]
 
 def backup_keys_to_json():
     try:
         cur.execute(
-            "SELECT key_code, plan, product, expires, status, added_at, sold_to, sold_at FROM key_pool"
+            "SELECT key_code, plan, product, expires, status, added_at FROM key_pool"
         )
         rows = cur.fetchall()
         data = {
@@ -172,8 +180,8 @@ def backup_keys_to_json():
             "count": len(rows),
             "keys": [
                 {
-                    "key": r[0], "plan": r[1], "product": r[2], "expires": r[3],
-                    "status": r[4], "added_at": r[5], "sold_to": r[6], "sold_at": r[7],
+                    "key": r[0], "plan": r[1], "product": r[2],
+                    "expires": r[3], "status": r[4], "added_at": r[5],
                 }
                 for r in rows
             ],
@@ -220,7 +228,8 @@ def main_menu(user_id: int = 0):
         keyboard.append([InlineKeyboardButton("🛠 QUẢN TRỊ ADMIN", callback_data="admin_panel")])
     return InlineKeyboardMarkup(keyboard)
 
-def broadcast_keyboard():
+def user_keyboard():
+    """Keyboard gửi cho user sau khi duyệt đơn (dưới tin nhắn key)"""
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🌐 Website", url=WEBSITE),
@@ -229,6 +238,15 @@ def broadcast_keyboard():
         [
             InlineKeyboardButton("📢 Kênh VIP", url=CHANNEL_LINK),
             InlineKeyboardButton("👑 Kho Key", callback_data="my_keys"),
+        ],
+    ])
+
+def group_broadcast_keyboard():
+    """Keyboard gửi lên GROUP — chỉ 2 nút: Vào Bot + Join Group"""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🤖 VÀO BOT NGAY", url=BOT_LINK),
+            InlineKeyboardButton("👥 JOIN GROUP", url=GROUP_LINK),
         ],
     ])
 
@@ -387,6 +405,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("paid_"):
         pkg_code = data.replace("paid_", "")
+        if pkg_code not in PACKAGES:
+            await query.answer("Gói không hợp lệ!", show_alert=True)
+            return
         context.user_data["pending_pkg"] = pkg_code
         pkg = PACKAGES[pkg_code]
         try:
@@ -489,7 +510,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user.id != ADMIN_ID:
             return
         cur.execute("SELECT COUNT(*) FROM users"); u = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM key_pool WHERE status='available'"); avail = cur.fetchone()[0]
+        avail = count_pool()
         cur.execute("SELECT COUNT(*) FROM orders WHERE status='pending'"); pend = cur.fetchone()[0]
         cur.execute("SELECT COUNT(*) FROM keys"); sold = cur.fetchone()[0]
         text = (
@@ -531,27 +552,63 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ QUAY LẠI", callback_data="admin_panel")]])
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
+    # ============ ✅ ADMIN DUYỆT ĐƠN ============
     elif data.startswith("approve_"):
         if user.id != ADMIN_ID:
+            await query.answer("Bạn không có quyền!", show_alert=True)
             return
-        order_id = int(data.replace("approve_", ""))
+        try:
+            order_id = int(data.replace("approve_", ""))
+        except ValueError:
+            return
+
         cur.execute(
-            "SELECT user_id, username, full_name, package, price, created_at, order_code FROM orders WHERE id=?",
+            "SELECT user_id, username, full_name, package, price, created_at, order_code, status "
+            "FROM orders WHERE id=?",
             (order_id,),
         )
         row = cur.fetchone()
         if not row:
             await query.answer("Đơn không tồn tại!", show_alert=True)
             return
-        uid, uname, fullname, pkg_name, price, created_at, order_code = row
+        uid, uname, fullname, pkg_name, price, created_at, order_code, ostatus = row
 
+        # ⚠️ Chống duyệt trùng
+        if ostatus != "pending":
+            await query.answer(f"Đơn này đã được xử lý rồi ({ostatus})!", show_alert=True)
+            return
+
+        # Xác định plan_code
         plan_code = None
         for code, p in PACKAGES.items():
             if p["name"] == pkg_name:
                 plan_code = code
                 break
+        if not plan_code:
+            await query.answer("Không xác định được gói!", show_alert=True)
+            return
 
-        key_code, expires = pop_key_from_pool(plan_code or "1d", uid)
+        # ⚠️ Lấy key từ pool (XOÁ HẲN sau khi lấy)
+        key_code, expires = pop_key_from_pool(plan_code)
+        if not key_code:
+            # 🚨 HẾT KEY — báo admin rõ ràng, KHÔNG cập nhật đơn
+            await query.answer("❌ HẾT KEY GÓI NÀY TRONG KHO!", show_alert=True)
+            try:
+                await context.bot.send_message(
+                    ADMIN_ID,
+                    f"⚠️ <b>HẾT KEY GÓI {pkg_name}!</b>\n\n"
+                    "<blockquote>"
+                    f"Đơn #<b>{order_id}</b> ({order_code}) chưa được duyệt.\n"
+                    f"Vui lòng nạp thêm key bằng lệnh <code>/up {plan_code}</code> "
+                    "rồi bấm duyệt lại."
+                    "</blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+            return
+
+        # ✅ Có key → ghi nhận & cập nhật DB
         now = datetime.now().strftime("%d/%m/%Y %H:%M")
         cur.execute(
             "INSERT INTO keys (user_id, key_code, product, price, purchased_at) VALUES (?,?,?,?,?)",
@@ -561,6 +618,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.commit()
         backup_keys_to_json()
 
+        # Gửi key cho user
         try:
             await context.bot.send_message(
                 uid,
@@ -575,11 +633,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "⚠️ <i>Tối đa 2 thiết bị / key. Không chia sẻ key cho người khác!</i>\n\n"
                 "Cảm ơn bạn đã tin tưởng <b>HuyDaiXuVn.Site</b> 💎",
                 parse_mode=ParseMode.HTML,
-                reply_markup=broadcast_keyboard(),
+                reply_markup=user_keyboard(),
             )
-        except Exception:
-            pass
+        except Exception as e:
+            logging.warning(f"Gửi key cho user {uid} lỗi: {e}")
 
+        # Broadcast lên Group — CHỈ 2 nút: Vào Bot + Join Group
         if GROUP_ID:
             user_display = f"@{uname}" if uname else html.escape(fullname or str(uid))
             broadcast_text = (
@@ -598,49 +657,71 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     GROUP_ID,
                     broadcast_text,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=broadcast_keyboard(),
+                    reply_markup=group_broadcast_keyboard(),
                     disable_web_page_preview=True,
                 )
             except Exception as e:
                 logging.warning(f"Group broadcast failed: {e}")
 
+        # Cập nhật tin nhắn bill của admin
         try:
             await query.edit_message_caption(
                 caption=f"✅ <b>ĐÃ DUYỆT ĐƠN #{order_id}</b>\n\n🔐 Key: <code>{key_code}</code>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
-            await query.edit_message_text(
-                f"✅ <b>ĐÃ DUYỆT ĐƠN #{order_id}</b>\n\n🔐 Key: <code>{key_code}</code>",
-                parse_mode=ParseMode.HTML,
-            )
-
-    elif data.startswith("reject_"):
-        if user.id != ADMIN_ID:
-            return
-        order_id = int(data.replace("reject_", ""))
-        cur.execute("SELECT user_id FROM orders WHERE id=?", (order_id,))
-        row = cur.fetchone()
-        cur.execute("UPDATE orders SET status='rejected' WHERE id=?", (order_id,))
-        conn.commit()
-        if row:
             try:
-                await context.bot.send_message(
-                    row[0],
-                    "❌ <b>Đơn hàng bị từ chối!</b>\n\n"
-                    "<blockquote>Vui lòng kiểm tra lại chuyển khoản hoặc liên hệ Admin để được hỗ trợ.</blockquote>",
+                await query.edit_message_text(
+                    f"✅ <b>ĐÃ DUYỆT ĐƠN #{order_id}</b>\n\n🔐 Key: <code>{key_code}</code>",
                     parse_mode=ParseMode.HTML,
                 )
             except Exception:
                 pass
+
+    # ============ ❌ ADMIN TỪ CHỐI ============
+    elif data.startswith("reject_"):
+        if user.id != ADMIN_ID:
+            await query.answer("Bạn không có quyền!", show_alert=True)
+            return
+        try:
+            order_id = int(data.replace("reject_", ""))
+        except ValueError:
+            return
+
+        cur.execute("SELECT user_id, status FROM orders WHERE id=?", (order_id,))
+        row = cur.fetchone()
+        if not row:
+            await query.answer("Đơn không tồn tại!", show_alert=True)
+            return
+        uid_r, ostatus = row
+        if ostatus != "pending":
+            await query.answer(f"Đơn này đã được xử lý rồi ({ostatus})!", show_alert=True)
+            return
+
+        cur.execute("UPDATE orders SET status='rejected' WHERE id=?", (order_id,))
+        conn.commit()
+
+        try:
+            await context.bot.send_message(
+                uid_r,
+                "❌ <b>Đơn hàng bị từ chối!</b>\n\n"
+                "<blockquote>Vui lòng kiểm tra lại chuyển khoản hoặc liên hệ Admin để được hỗ trợ.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
         try:
             await query.edit_message_caption(
                 caption=f"❌ <b>ĐÃ TỪ CHỐI ĐƠN #{order_id}</b>", parse_mode=ParseMode.HTML
             )
         except Exception:
-            await query.edit_message_text(
-                f"❌ <b>ĐÃ TỪ CHỐI ĐƠN #{order_id}</b>", parse_mode=ParseMode.HTML
-            )
+            try:
+                await query.edit_message_text(
+                    f"❌ <b>ĐÃ TỪ CHỐI ĐƠN #{order_id}</b>", parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
 
     elif data == "back":
         await query.edit_message_text(
@@ -860,13 +941,13 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     cur.execute("SELECT COUNT(*) FROM users"); u = cur.fetchone()[0]
     cur.execute("SELECT COUNT(*) FROM keys"); k = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM key_pool WHERE status='available'"); p = cur.fetchone()[0]
+    avail = count_pool()
     cur.execute("SELECT COUNT(*) FROM orders WHERE status='pending'"); o = cur.fetchone()[0]
     await update.message.reply_text(
         "📊 <b>THỐNG KÊ HỆ THỐNG</b>\n\n"
         f"<blockquote>👥 Users: <b>{u}</b>\n"
         f"🔑 Keys đã bán: <b>{k}</b>\n"
-        f"📦 Key còn trong kho: <b>{p}</b>\n"
+        f"📦 Key còn trong kho: <b>{avail}</b>\n"
         f"⏳ Đơn chờ duyệt: <b>{o}</b></blockquote>",
         parse_mode=ParseMode.HTML,
     )
