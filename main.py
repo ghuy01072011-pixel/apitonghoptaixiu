@@ -26,7 +26,7 @@ from telegram.ext import (
 )
 
 # ================== CẤU HÌNH ==================
-BOT_TOKEN     = os.getenv("BOT_TOKEN", "9282620871:AAHHNc4nVBVgkOGYKS__T4hSlc0Qw-wUkqY")
+BOT_TOKEN     = os.getenv("BOT_TOKEN", "8989905228:AAHcyp_mtN2lf3Q9nhcCtcM9jaohKch8ggE")
 BOT_USERNAME  = os.getenv("BOT_USERNAME", "@HuyDaiXuVn_Bot")
 BOT_LINK      = f"https://t.me/{BOT_USERNAME.lstrip('@')}"
 WEBSITE       = "https://HuyDaiXuVn.Site"
